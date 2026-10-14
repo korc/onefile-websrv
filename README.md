@@ -199,6 +199,21 @@ go build ./cmd/ws_tunnel
 
 It connects to the websocket URL using the `tcp-forwarder` subprotocol and exposes the given target. Multiple `<ws-url> <tcp-host:port>` pairs can be given on one command line.
 
+#### WebSocket Tunneling
+
+- `params` is a pool name. A map such as `-map /sockets/=wstnl:sockpool01` supports listeners on different paths, for example `/sockets/ssh` and `/sockets/web`.
+- A websocket using the `tcp-forwarder` subprotocol binds the requested URL path as a listener:
+  - only one listener can be bound to one path
+  - text control messages include `OPEN`, `CLOSE`, `CONNECTED`, `CLOSED` and `FAILED`
+  - binary messages carry TCP data prefixed by the 4-byte (network order) session id
+- An ordinary websocket connection (for example from `ws_client`) is routed to the listener bound on the same URL path:
+  - returns `404` if no listener is bound on that path
+  - the server asks the listener to open a session with `OPEN <id>`
+  - returns `503` if the listener fails to open the session
+- After a session is opened, binary data is exchanged between websocket client and listener. Client text messages are converted to binary before forwarding to the listener; listener data is converted back to text if the client's last message was text.
+- Supported options before the pool name in `{...}`:
+  - `enc=<encoding>` set the text encoding used for conversion (default `utf-8`)
+
 #### Debug handler
 
 Includes client certificate hash, which can be used for `-auth` option's `Cert` method
