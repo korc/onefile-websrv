@@ -1,15 +1,23 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/x509"
+	"encoding/base32"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
+	"math/big"
 	"net/http"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v4"
@@ -70,6 +78,15 @@ func parseJWTKeyString(keyString string) (data []byte, err error) {
 	return
 }
 
+type storedToken struct {
+	storedFor   string
+	storedAt    time.Time
+	accessToken string
+}
+
+var storedTokens = map[string]storedToken{}
+var storedTokensMutex = sync.Mutex{}
+
 func (j *jwtHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	claims := make(jwt.MapClaims)
 	if j.claims != nil {
@@ -126,14 +143,123 @@ func (j *jwtHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 	token := jwt.NewWithClaims(j.method, claims)
+	if kid, hasKid := j.options["kid"]; hasKid {
+		token.Header["kid"] = kid
+	}
 	jwtStr, err := token.SignedString(j.key)
 	if err != nil {
 		logf(req, logLevelError, "Could not sign: %s", err)
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
-	w.Header().Add("Content-Type", "application/jwt")
-	w.Write([]byte(jwtStr))
+	if j.options["store-for"] != "" {
+		storeOAuthToken(w, req, j.options["store-for"], jwtStr)
+	} else {
+		w.Header().Add("Content-Type", "application/jwt")
+		w.Write([]byte(jwtStr))
+	}
+}
+
+func writeOAuthError(w http.ResponseWriter, r *http.Request, errorCode, errorDescription string) {
+	w.Header().Add("Content-Type", "application/json;charset=UTF-8")
+	w.WriteHeader(http.StatusBadRequest)
+	errorData := map[string]interface{}{
+		"error": errorCode,
+	}
+	if errorDescription != "" {
+		errorData["error_description"] = errorDescription
+	}
+	if err := json.NewEncoder(w).Encode(errorData); err != nil {
+		logf(r, logLevelError, "cannot encode error: %s", err)
+	}
+}
+
+func storeOAuthToken(w http.ResponseWriter, r *http.Request, storeFor, value string) {
+	logf(r, logLevelInfo, "storing token")
+
+	codeBytes := make([]byte, 20)
+	rand.Reader.Read(codeBytes)
+	code := base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").EncodeToString(codeBytes)
+	storeForValue, solved, err := GetRequestParam(storeFor, r)
+	if !solved {
+		logf(r, logLevelError, "cannot get store-for parameter %#v: %s", storeFor, err)
+		w.WriteHeader(http.StatusBadRequest)
+		w.Write([]byte("cannot solve store-for"))
+		return
+	}
+	storedTokensMutex.Lock()
+	storedTokens[code] = storedToken{
+		accessToken: value,
+		storedAt:    time.Now(),
+		storedFor:   storeForValue,
+	}
+	storedTokensMutex.Unlock()
+	w.Header().Add("Content-Type", "application/oauth-code")
+	w.Write([]byte(code))
+}
+
+func retrieveStoredOAuthCode(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "PUT" {
+		storeOAuthToken(w, r, "str:"+r.PostFormValue("redirect_uri"), r.PostFormValue("jwt"))
+		return
+	}
+	if r.Method != "POST" {
+		logf(r, logLevelError, "using method %#v instead 'POST'", r.Method)
+		writeOAuthError(w, r, "invalid_request", "wrong method")
+		return
+	}
+
+	if os.Getenv("DEBUG_RETRIEVE_OAUTH") != "" {
+		r.ParseForm()
+		logf(r, logLevelInfo, "POST parameters: %#v", r.PostForm)
+		u, p, ok := r.BasicAuth()
+		logf(r, logLevelInfo, "Basic auth: ok=%#v username=%#v password=%#v", ok, u, p)
+	}
+
+	if grantType := r.PostFormValue("grant_type"); grantType != "authorization_code" {
+		logf(r, logLevelError, "invalid grant type %#v", grantType)
+		if grantType == "" {
+			writeOAuthError(w, r, "invalid_request", "missing grant_type")
+		} else {
+			writeOAuthError(w, r, "unsupported_grant_type", "")
+		}
+		return
+	}
+	code := r.PostFormValue("code")
+	if code == "" {
+		logf(r, logLevelError, "no code")
+		writeOAuthError(w, r, "invalid_request", "no code")
+		return
+	}
+	redirectUri := r.PostFormValue("redirect_uri")
+	if redirectUri == "" {
+		logf(r, logLevelError, "no redirect_uri")
+		writeOAuthError(w, r, "invalid_request", "no redirect_uri")
+		return
+	}
+	storedTokensMutex.Lock()
+	token, have := storedTokens[code]
+	if have {
+		delete(storedTokens, code)
+	}
+	storedTokensMutex.Unlock()
+	if !have {
+		logf(r, logLevelError, "no code %#v in storage", code)
+		writeOAuthError(w, r, "invalid_grant", "no code in storage")
+		return
+	}
+	if redirectUri != token.storedFor {
+		logf(r, logLevelError, "code %#v redirect_uri %#v does not match stored-for %#v", code, redirectUri, token.storedFor)
+		writeOAuthError(w, r, "invalid_grant", "bad redirect_uri")
+		return
+	}
+	w.Header().Add("Content-Type", "application/json;charset=UTF-8")
+	if err := json.NewEncoder(w).Encode(map[string]any{
+		"id_token":   token.accessToken,
+		"token_type": "bearer",
+	}); err != nil {
+		logf(r, logLevelError, "cannot encode response: %s", err)
+	}
 }
 
 func loadPEMType(pemType string, data []byte) []byte {
@@ -178,7 +304,7 @@ func newJWTHandler(params string) (handler *jwtHandler) {
 			} else {
 				handler.claims[opt] = val
 			}
-		case "b64", "alg":
+		case "b64", "alg", "kid", "store-for":
 		default:
 			if strings.HasSuffix(opt, "_repl") {
 				parts := strings.Split(val, val[:1])
@@ -212,6 +338,18 @@ func newJWTHandler(params string) (handler *jwtHandler) {
 		signAlgo = "HS256"
 	}
 
+	if signAlgo == "jwk" {
+		var err error
+		var kid string
+		signAlgo, signingSource, kid, err = parseJWK(signingSource)
+		if err != nil {
+			logf(nil, logLevelFatal, "Could not read JWK data from %s", err)
+		}
+		if _, have := options["kid"]; kid != "" && !have {
+			options["kid"] = kid
+		}
+	}
+
 	handler.method = jwt.GetSigningMethod(signAlgo)
 	switch signAlgo {
 	case "RS256", "RS384", "RS512", "PS256", "PS384", "PS512":
@@ -242,9 +380,69 @@ func newJWTHandler(params string) (handler *jwtHandler) {
 	return
 }
 
+func parseJWK(data []byte) (signAlgo string, asnData []byte, kid string, err error) {
+	jwk := map[string]interface{}{}
+
+	err = json.Unmarshal(data, &jwk)
+	if err != nil {
+		return "", nil, "", err
+	}
+	if kidVal, has := jwk["kid"]; has {
+		kid = kidVal.(string)
+	}
+	signAlgo = jwk["alg"].(string)
+	switch signAlgo {
+	case "ES256", "ES384", "ES512":
+		key := ecdsa.PrivateKey{}
+		switch jwk["crv"].(string) {
+		case "P-224":
+			key.Curve = elliptic.P224()
+		case "P-256":
+			key.Curve = elliptic.P256()
+		case "P-384":
+			key.Curve = elliptic.P384()
+		case "P-521":
+			key.Curve = elliptic.P521()
+		default:
+			return "", nil, "", fmt.Errorf("unknown %s curve: %s", signAlgo, jwk["crv"].(string))
+		}
+		var data []byte
+		data, err = base64.RawURLEncoding.DecodeString(jwk["d"].(string))
+		if err != nil {
+			logf(nil, logLevelFatal, "cannot decode 'd': %s", err)
+			return "", nil, "", err
+		}
+		key.D = big.NewInt(0).SetBytes(data)
+
+		data, err = base64.RawURLEncoding.DecodeString(jwk["x"].(string))
+		if err != nil {
+			logf(nil, logLevelFatal, "cannot decode 'x': %s", err)
+			return "", nil, "", err
+		}
+		key.X = big.NewInt(0).SetBytes(data)
+
+		data, err = base64.RawURLEncoding.DecodeString(jwk["y"].(string))
+		if err != nil {
+			logf(nil, logLevelFatal, "cannot decode 'y': %s", err)
+			return "", nil, "", err
+		}
+		key.Y = big.NewInt(0).SetBytes(data)
+
+		asnData, err = x509.MarshalECPrivateKey(&key)
+		asnData = pem.EncodeToMemory(&pem.Block{Bytes: asnData, Type: "EC PRIVATE KEY"})
+		return
+	default:
+		return "", nil, "", fmt.Errorf("unknown signing algorithm: %s", signAlgo)
+	}
+}
+
 func init() {
 	addProtocolHandler("jwt", func(_, s string, sc *serverConfig) (http.Handler, error) {
 		sc.logger.Log(logLevelInfo, "new JWT handler", map[string]interface{}{"parameters": s})
 		return newJWTHandler(s), nil
+	})
+	addProtocolHandler("oauth-token", func(urlPath, params string, cfg *serverConfig) (http.Handler, error) {
+		cfg.logger.Log(logLevelInfo, "new OAuth token retriever", map[string]interface{}{"parameters": params})
+		return http.HandlerFunc(retrieveStoredOAuthCode), nil
 	})
 }

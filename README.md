@@ -133,7 +133,11 @@ Options marked with `multi-arg` can be specified multiple times on command-line,
       - `tls-cs` include full tls.ConnectionState in JSON output
   - `cgi:` Run a CGI script specified by `params`.
   - `jwt:` generate JWT token
-  - `ws-proxy:` WebSocket proxy service, to be used with `ws_proxy`
+  - `oauth-token:` POST-capable handler of retrieving `authorization_token`, saved via `store-for`. For client id check use basic auth.
+  - `wstnl:` WebSocket tunneling service (cf. "WebSocket Tunneling" below)
+    - handler `params` designate a pool name; multiple listeners/clients can share a pool while binding different URL paths under the mapped prefix
+  - `rp:{hdr=val..}reqParam` create content using *Request Parameters* string, optionally setting headers (value also in rp format)
+    - ex: `rp:{Content-Type=str:application/json}tmpl:str:{{printf "%s" (json (map "sub" (rp "jwt:sub:auth:bearer" .req)))}}`
 
 #### WebSocket handler
 
@@ -152,8 +156,7 @@ Options marked with `multi-arg` can be specified multiple times on command-line,
 
 #### HTTP handler
 
-- `params` must be complete URL starting with `http:`, `https:`, `unix:` or `wsprx:`
-  - `wsprx` is handled by `ws-proxy:` mapped server, hostname component as name of it (example below)
+- `params` must be complete URL starting with `http:`, `https:` or `unix:`
 - supports unix sockets in the format of `unix:///path/to/unix-socket:/urlpath`
 - comma-separated options between `{...}` before URL:
   - `cert` and `key` options to set TLS backend client certificate and key files
@@ -170,25 +173,31 @@ Options marked with `multi-arg` can be specified multiple times on command-line,
   - `fix-ws-hdr=1` make sure `Sec-Websocket-*` headers are sent as `Sec-WebSocket-*`
   - `ca=<filename>` to set remote RootCAs PEM file
 
-#### Example: Using HTTP handler with `wsprx` schema
+#### WebSocket Tunneling
 
-Goal: passing backend http server to external front-end. External server possibly publicly accessible, backend possibly in the internal network (a'la ngrok).
+- `params` is a pool name. A map such as `-map /sockets/=wstnl:sockpool01` supports listeners on different paths, for example `/sockets/ssh` and `/sockets/web`.
+- A websocket using the `tcp-forwarder` subprotocol binds the requested URL path as a listener:
+  - only one listener can be bound to one path
+  - text control messages include `OPEN`, `CLOSE`, `CONNECTED`, `CLOSED` and `FAILED`
+  - binary messages carry TCP data prefixed by the 4-byte (network order) session id
+- An ordinary websocket connection (for example from `ws_client`) is routed to the listener bound on the same URL path:
+  - returns `404` if no listener is bound on that path
+  - the server asks the listener to open a session with `OPEN <id>`
+  - returns `503` if the listener fails to open the session
+- After a session is opened, binary data is exchanged between websocket client and listener. Client text messages are converted to binary before forwarding to the listener; listener data is converted back to text if the client's last message was text.
+- Supported options before the pool name in `{...}`:
+  - `enc=<encoding>` set the text encoding used for conversion (default `utf-8`)
 
-- front-end web service:
-  `onefile-websrv -map /=http:wsprx://backend -map /.srv=ws-proxy:{listener=1}backend`
-- back-end web service:
-  `onefile-websrv -map /=file:/data/web/html -listen 127.0.0.1:8000`
-- back-end to front-end connector (from `cmd/ws_proxy`):
-  `ws_proxy -ws ws://front-end-srv/.srv -connect 127.0.0.1:8000`
+#### WebSocket Tunneling helper (`ws_tunnel`)
 
-NOTE: If front-end is accessible from public internet, you should additionally protect `/.srv` endpoint properly with `-acl` options.
+A helper program is available in `cmd/ws_tunnel` to bind a local TCP target to a `wstnl` listener URL:
 
-#### WebSocket Proxy handler
+```sh
+go build ./cmd/ws_tunnel
+./ws_tunnel ws://front-end-srv/sockets/ssh 127.0.0.1:22
+```
 
-- `params` is a internal name for this proxy. options:
-  - `{listener=1}` make this a server socket for `ws_proxy` endpoint
-  - `{re=...}` searches URL.Path, and `params` as template for name
-    - ex: `-map /prx/=ws-proxy:{re=^/prx/(.+)}prx-$1`
+It connects to the websocket URL using the `tcp-forwarder` subprotocol and exposes the given target. Multiple `<ws-url> <tcp-host:port>` pairs can be given on one command line.
 
 #### Debug handler
 
@@ -213,6 +222,9 @@ Before program name, can specify environment and args with `{` `}`
     - default algorithm is `HS256`
     - `RS*` and `PS*` source must be PEM-encoded RSA private key (PKCS#1)
     - `ES*` source is EC-DSA key
+    - `jwt` source is parsed as JSON-formatted JWK file and algorithm set accordingly to it's contents (currently only `ES*` values supported)
+      - generation example: `jose jwk gen -i '{"alg":"ES256","kid":"key-0001"}' -o privkey.jwk`
+      - extract public keys: `jose jwk pub -i privkey.jwk -s -o pubkeys.jwks`
   - `<key>=<value>`: set `key` in the issued claim to `value`
     - if `key` ends with `_claim`, that is removed
     - if `key` ands with `<claim>_repl`, it must contain sed-like string replacement in `@regex@replacement@` format, which will be applied to the claim `<claim>`
@@ -225,6 +237,8 @@ Before program name, can specify environment and args with `{` `}`
           - `today` to make relation based on start of the day in server localtime
           - `q:` get duration relative to issue time from URL query
     - `exp` is by default set to `ts:+5m`, use `exp=` with empty value to explicitly disable JWT expiration
+    - `kid` can be used to set key id value in header. For setting claim with same name use `_claim` suffix.
+    - `store-for` is a request parameter for redirect_uri to store JWT for later retrieval via oauth-token endpoint (loosely) following OAuth 2.0 protocol
 
 ##### Examples:
 
