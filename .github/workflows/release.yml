@@ -1,9 +1,11 @@
-name: Devel pre-release
+name: Release
 
 on:
   push:
     branches:
       - devel
+    tags:
+      - "v*"
   workflow_dispatch:
 
 permissions:
@@ -78,7 +80,7 @@ jobs:
           path: ${{ steps.build.outputs.archive }}
 
   release:
-    name: Publish pre-release
+    name: Publish release
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -107,20 +109,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          short_sha="${GITHUB_SHA::7}"
-          date_part="$(date -u +%Y%m%d)"
-          tag="devel-${date_part}-${short_sha}"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "name=Devel pre-release ${tag}" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "name=Release ${tag}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          else
+            short_sha="${GITHUB_SHA::7}"
+            date_part="$(date -u +%Y%m%d)"
+            tag="devel-${date_part}-${short_sha}"
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "name=Devel pre-release ${tag}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Create GitHub pre-release
+      - name: Create GitHub release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: ${{ steps.meta.outputs.name }}
-          prerelease: true
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           body: |
-            Automated pre-release from the `devel` branch.
+            Automated release from the `${{ github.ref_name }}` ref.
 
             Commit: ${{ github.sha }}
           files: |

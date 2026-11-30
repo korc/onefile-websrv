@@ -3,6 +3,8 @@ name: dockerhub
 on:
   push:
     branches: [ master, devel ]
+    tags:
+      - "v*"
 
 jobs:
   docker:
@@ -35,4 +37,14 @@ jobs:
         with:
           push: true
           tags: ${{ vars.DOCKERHUB_USERNAME }}/onefile-websrv:dev
+          platforms: linux/amd64,linux/arm64
+      -
+        name: Build and push tag
+        uses: docker/build-push-action@v4
+        if: ${{ startsWith(github.ref, 'refs/tags/') }}
+        with:
+          push: true
+          tags: |
+            ${{ vars.DOCKERHUB_USERNAME }}/onefile-websrv:${{ github.ref_name }}
+            ${{ vars.DOCKERHUB_USERNAME }}/onefile-websrv:latest
           platforms: linux/amd64,linux/arm64
