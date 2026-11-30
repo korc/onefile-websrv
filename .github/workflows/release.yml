@@ -64,19 +64,24 @@ jobs:
             CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
               go build -trimpath -ldflags="-s -w" -o "$stage/${name}${ext}" "./$d"
           done
+          base="onefile-websrv-devel"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            base="onefile-websrv"
+          fi
           if [[ "$GOOS" == "windows" ]]; then
-            archive="onefile-websrv-devel-${GOOS}-${GOARCH}.zip"
+            archive="${base}-${GOOS}-${GOARCH}.zip"
             (cd "$stage" && zip -q -r "../${archive}" .)
           else
-            archive="onefile-websrv-devel-${GOOS}-${GOARCH}.tar.gz"
+            archive="${base}-${GOOS}-${GOARCH}.tar.gz"
             tar -C "$stage" -czf "$archive" .
           fi
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
 
       - name: Upload archive
         uses: actions/upload-artifact@v4
         with:
-          name: onefile-websrv-devel-${{ matrix.goos }}-${{ matrix.goarch }}
+          name: ${{ steps.build.outputs.base }}-${{ matrix.goos }}-${{ matrix.goarch }}
           path: ${{ steps.build.outputs.archive }}
 
   release:
