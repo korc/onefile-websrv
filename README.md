@@ -82,7 +82,9 @@ websrv -h
   -key string
       SSL key file
   -listen string
-      Listen ip:port or /path/to/unix-socket (default ":80")
+      Listen ip:port, /path/to/unix-socket, or ws://|wss:// URL to listen through a WebSocket tunnel (default ":80")
+  -wstnl-insecure
+      Skip TLS certificate verification when -listen is a wss:// URL
   -loglevel string
       Max log level (one of FATAL, ERROR, WARNING, INFO, VERBOSE, DEBUG) (default "info")
   -map value
@@ -213,6 +215,19 @@ It connects to the websocket URL using the `tcp-forwarder` subprotocol and expos
 - After a session is opened, binary data is exchanged between websocket client and listener. Client text messages are converted to binary before forwarding to the listener; listener data is converted back to text if the client's last message was text.
 - Supported options before the pool name in `{...}`:
   - `enc=<encoding>` set the text encoding used for conversion (default `utf-8`)
+
+#### Listening through a WebSocket tunnel (`-listen ws://` / `wss://`)
+
+Instead of binding a local socket and exposing it with the `ws_tunnel` helper, `websrv` itself can connect outwards to a `wstnl` listener URL:
+
+```sh
+onefile-websrv -listen wss://front.example.com/sockets/web -map /=file:/var/www
+```
+
+- `ws://` and `wss://` URLs make websrv register as the `tcp-forwarder` listener of the given URL; clients connecting to the remote `wstnl` endpoint reach the local HTTP handlers through the tunnel
+- equivalent to `-listen :8080` plus `ws_tunnel wss://front.example.com/sockets/web tcp://localhost:8080`, without the extra process and local port
+- the tunnel connection is re-established automatically (with backoff) if it drops
+- `-wstnl-insecure` skips TLS certificate verification of the `wss://` endpoint
 
 #### Debug handler
 

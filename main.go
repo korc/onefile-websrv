@@ -29,12 +29,13 @@ func main() {
 		logger: &simpleLogger{currentLevel: logLevelWarning},
 	}
 	var (
-		listenAddr    = flag.String("listen", ":80", "Listen ip:port or /path/to/unix-socket")
+		listenAddr    = flag.String("listen", ":80", "Listen ip:port, /path/to/unix-socket, or ws://|wss:// URL to listen through a WebSocket tunnel")
 		certFile      = flag.String("cert", "", "SSL certificate file or autocert cache dir")
 		certFileFb    = flag.String("cert-fallback", "", "Certificate file to use if ACME fails")
 		keyFile       = flag.String("key", "", "SSL key file")
 		acmeHTTP      = flag.String("acmehttp", ":80", "Listen address for ACME http-01 challenge")
 		wsReadTimeout = flag.Duration("wstmout", 60*time.Second, "Websocket alive check timer in seconds")
+		wstnlInsecure = flag.Bool("wstnl-insecure", false, "Skip TLS certificate verification when -listen is a wss:// URL")
 		loglevelFlag  = flag.String("loglevel", "info", "Max log level (one of "+strings.Join(logLevelStr, ", ")+")")
 		reqlog        = flag.String("reqlog", "", "URL to log request details to (supports also unix:///dir/unix-socket:/path URLs)")
 		tls12Max      = flag.Bool("tls12max", false, "Use TLS1.2 as maximum supported version")
@@ -166,17 +167,26 @@ func main() {
 		}
 	}
 
-	listenProto := "tcp"
-	if (*listenAddr)[:1] == "/" || (*listenAddr)[:1] == "@" || (*listenAddr)[:2] == "./" {
-		listenProto = "unix"
-		if (*listenAddr)[:1] != "@" {
-			_ = os.Remove(*listenAddr)
+	var ln net.Listener
+	if strings.HasPrefix(*listenAddr, "ws://") || strings.HasPrefix(*listenAddr, "wss://") {
+		// Connect outwards to a remote wstnl endpoint instead of binding a
+		// local socket; clients of the remote endpoint reach this server
+		// through the websocket tunnel.
+		ln = newWstnlTunnelLn(*listenAddr, *wstnlInsecure)
+	} else {
+		listenProto := "tcp"
+		if (*listenAddr)[:1] == "/" || (*listenAddr)[:1] == "@" || (*listenAddr)[:2] == "./" {
+			listenProto = "unix"
+			if (*listenAddr)[:1] != "@" {
+				_ = os.Remove(*listenAddr)
+			}
 		}
-	}
 
-	ln, err := net.Listen(listenProto, *listenAddr)
-	if err != nil {
-		logf(nil, logLevelFatal, "Listen on %#v failed: %s", *listenAddr, err)
+		var err error
+		ln, err = net.Listen(listenProto, *listenAddr)
+		if err != nil {
+			logf(nil, logLevelFatal, "Listen on %#v failed: %s", *listenAddr, err)
+		}
 	}
 	logf(nil, logLevelInfo, "Listening on %s", ln.Addr().String())
 	if *certFile != "" {
