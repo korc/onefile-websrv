@@ -281,3 +281,93 @@ func randOrZero(b []byte) (int, error) {
 	}
 	return len(b), nil
 }
+
+// TestWSTNLBackendCloseAfterResponse reproduces the bug from bugreport.md:
+// when the backend closes the TCP connection immediately after writing the
+// response (as `python -mhttp.server` does with HTTP/1.0), the response can
+// be truncated or lost because closeWS() tears down the websocket before the
+// writer goroutine has flushed the queued response bytes.
+func TestWSTNLBackendCloseAfterResponse(t *testing.T) {
+	forwarderPath := ensureWsTunnel(t)
+
+	// Backend: writes a full HTTP/1.0-style response, then closes the
+	// connection immediately -- mimicking python -mhttp.server.
+	const bodySize = 200 * 1024
+	body := make([]byte, bodySize)
+	for i := range body {
+		body[i] = byte('A' + i%26)
+	}
+	respHeader := "HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nContent-Length: " +
+		fmtInt(bodySize) + "\r\n\r\n"
+
+	backendLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backendLn.Close()
+	go func() {
+		for {
+			conn, err := backendLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 4096)
+				_, _ = c.Read(buf) // consume the request
+				_, _ = c.Write([]byte(respHeader))
+				_, _ = c.Write(body)
+				// close immediately, like python -mhttp.server does
+			}(conn)
+		}
+	}()
+
+	srv := httptest.NewServer(&wstnlHandler{poolName: "closetest", encoding: "utf-8"})
+	defer srv.Close()
+
+	listenPath := "/close-after-response"
+	wsURL := "ws://" + srv.Listener.Addr().String() + listenPath
+	cmd := exec.Command(forwarderPath, wsURL, backendLn.Addr().String())
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	time.Sleep(1 * time.Second)
+
+	const iterations = 100
+	request := []byte("GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
+	var failures int
+	for i := 0; i < iterations; i++ {
+		ws, _, err := grlws.DefaultDialer.Dial(wsURL, nil)
+		if err != nil {
+			t.Fatalf("iteration %d: dial failed: %v", i, err)
+		}
+		ws.SetReadDeadline(time.Now().Add(10 * time.Second))
+		ws.SetWriteDeadline(time.Now().Add(10 * time.Second))
+
+		if err := ws.WriteMessage(grlws.BinaryMessage, request); err != nil {
+			t.Fatalf("iteration %d: write failed: %v", i, err)
+		}
+
+		var resp bytes.Buffer
+		var readErr error
+		for resp.Len() < len(respHeader)+bodySize {
+			_, chunk, rerr := ws.ReadMessage()
+			if rerr != nil {
+				readErr = rerr
+				break
+			}
+			resp.Write(chunk)
+		}
+		ws.Close()
+
+		if readErr != nil || resp.Len() != len(respHeader)+bodySize {
+			failures++
+			t.Errorf("iteration %d: got %d/%d bytes (want %d), read error: %v",
+				i, resp.Len(), len(respHeader)+bodySize, len(respHeader)+bodySize, readErr)
+		}
+	}
+	if failures > 0 {
+		t.Fatalf("%d/%d iterations lost or truncated the response", failures, iterations)
+	}
+}

@@ -140,6 +140,13 @@ func (l *wstnlListener) close() {
 	})
 }
 
+// wstnlDrainTimeout bounds how long closeWS waits for the writer goroutine to
+// flush already-queued outbound messages before force-closing the websocket.
+// In the normal case the writer finishes almost immediately; the timeout only
+// matters when the writer is stuck in WriteMessage against a client that is
+// not reading (there, force-closing the connection is what unblocks it).
+const wstnlDrainTimeout = 2 * time.Second
+
 func (s *wstnlSession) closeWS() {
 	s.closeOnce.Do(func() {
 		log.Printf("wstnl client disconnected: pool=%s session=%d packets_in=%d bytes_in=%d packets_out=%d bytes_out=%d",
@@ -155,18 +162,27 @@ func (s *wstnlSession) closeWS() {
 		s.ws = nil
 		writerDone := s.writerDone
 		s.writeMu.Unlock()
-		// Close the websocket before waiting for the writer: if the writer is
-		// blocked in WriteMessage (e.g. the client connected but is not
-		// reading), closing the connection unblocks it. Doing it the other way
-		// around deadlocks.
-		if ws != nil {
-			ws.Close()
-		}
+		// Signal the writer to stop accepting new work, then give it a bounded
+		// chance to flush anything already queued. Closing the websocket before
+		// the drain would silently drop queued messages (e.g. a response that
+		// arrived just before the backend's CLOSED marker, as happens with
+		// HTTP/1.0 servers like python -mhttp.server). The force-close after the
+		// timeout is still needed: if the writer is blocked in WriteMessage
+		// (client connected but not reading), closing the connection is what
+		// unblocks it; waiting for the drain unbounded would deadlock.
 		if ch != nil {
 			close(ch)
 		}
 		if writerDone != nil {
-			<-writerDone
+			timer := time.NewTimer(wstnlDrainTimeout)
+			select {
+			case <-writerDone:
+			case <-timer.C:
+			}
+			timer.Stop()
+		}
+		if ws != nil {
+			ws.Close()
 		}
 		close(s.done)
 	})
