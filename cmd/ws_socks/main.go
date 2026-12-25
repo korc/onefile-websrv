@@ -371,6 +371,27 @@ func (s *session) Chunks() <-chan []byte { return s.chunks }
 // frame parser would misinterpret them.
 func (s *session) StartUDP() { s.udpMode.Store(true) }
 
+// sessLogger emits session log lines tagged with the listener index and the
+// session id (rendered as 8 lowercase hex digits), so every entry is
+// attributable to one session without repeating the URL. The index->URL
+// mapping is printed once at listener connect time (see run()).
+type sessLogger struct {
+	index int
+	id    uint32
+}
+
+// info logs at normal level (always emitted).
+func (l sessLogger) info(format string, args ...any) {
+	log.Printf("[%d]%08x: %s", l.index, l.id, fmt.Sprintf(format, args...))
+}
+
+// debug logs at debug level (only with -debug).
+func (l sessLogger) debug(format string, args ...any) {
+	if debugLog {
+		l.info(format, args...)
+	}
+}
+
 // terminate ends the session: it unblocks all readers and waits, removes the
 // session from the listener and (if notify) tells the front-end that the
 // session is closed.
@@ -390,6 +411,7 @@ func (s *session) terminate(notify bool) {
 // ---------------------------------------------------------------------------
 
 type listener struct {
+	index    int
 	wsURL    string
 	cfg      socksConfig
 	mu       sync.Mutex
@@ -398,8 +420,9 @@ type listener struct {
 	done     chan struct{}
 }
 
-func newListener(wsURL string, cfg socksConfig) *listener {
+func newListener(index int, wsURL string, cfg socksConfig) *listener {
 	return &listener{
+		index:    index,
 		wsURL:    wsURL,
 		cfg:      cfg,
 		sessions: make(map[uint32]*session),
@@ -472,16 +495,18 @@ func (l *listener) handleOpen(id uint32) {
 		st.terminate(false)
 		return
 	}
-	log.Printf("ws_socks %s: session %d opened", l.wsURL, id)
+	sessLogger{l.index, id}.info("opened")
 	go l.runSession(st)
 }
 
 func (l *listener) runSession(st *session) {
-	defer st.terminate(true)
-	if err := runSocks(st, l.cfg); err != nil {
-		if debugLog {
-			log.Printf("ws_socks %s: session %d ended: %v", l.wsURL, st.id, err)
-		}
+	lg := sessLogger{l.index, st.id}
+	defer func() {
+		st.terminate(true)
+		lg.info("closed")
+	}()
+	if err := runSocks(st, l.cfg, lg); err != nil {
+		lg.debug("ended: %v", err)
 	}
 }
 
@@ -525,7 +550,7 @@ func (l *listener) run() {
 	header := http.Header{"Sec-Websocket-Protocol": {"tcp-forwarder"}}
 	ws, resp, err := websocket.DefaultDialer.Dial(l.wsURL, header)
 	if err != nil {
-		log.Printf("ws_socks: could not connect websocket %s: %v", l.wsURL, err)
+		log.Printf("ws_socks: could not connect websocket ws[%d]=%s: %v", l.index, l.wsURL, err)
 		if resp != nil {
 			log.Printf("ws_socks: response: %#v", resp)
 		}
@@ -535,7 +560,7 @@ func (l *listener) run() {
 	l.ws = ws
 	l.mu.Unlock()
 
-	log.Printf("ws_socks: listener connected: ws=%s auth=%v", l.wsURL, l.cfg.authRequired())
+	log.Printf("ws_socks: listener connected: ws[%d]=%s auth=%v", l.index, l.wsURL, l.cfg.authRequired())
 	defer func() {
 		l.mu.Lock()
 		close(l.done)
@@ -663,11 +688,15 @@ func repName(rep byte) string {
 	}
 }
 
+// maxSeenUDPPeers bounds the per-association peer tracking used for
+// first-sighting logs, so an abusive client cannot grow it without limit.
+const maxSeenUDPPeers = 1024
+
 // runSocks drives the SOCKS5 server state machine for one session: greeting,
 // optional authentication, one request, then the relay. It returns when the
 // session ends.
-func runSocks(sio socksIO, cfg socksConfig) error {
-	if err := greet(sio, cfg); err != nil {
+func runSocks(sio socksIO, cfg socksConfig, lg sessLogger) error {
+	if err := greet(sio, cfg, lg); err != nil {
 		return err
 	}
 	// request header: VER CMD RSV ATYP
@@ -694,18 +723,16 @@ func runSocks(sio socksIO, cfg socksConfig) error {
 	}
 	port := binary.BigEndian.Uint16(pb)
 
-	if debugLog {
-		log.Printf("ws_socks: request %s %s %s:%d (atyp %s)",
-			cmdName(hdr[1]), cmdTransport(hdr[1]), host, port, atypName(hdr[3]))
-	}
+	lg.debug("request %s %s %s:%d (atyp %s)",
+		cmdName(hdr[1]), cmdTransport(hdr[1]), host, port, atypName(hdr[3]))
 
 	switch hdr[1] {
 	case cmdConnect:
-		return socksConnect(sio, host, port)
+		return socksConnect(sio, host, port, lg)
 	case cmdBind:
-		return socksBind(sio, host, port)
+		return socksBind(sio, host, port, lg)
 	case cmdUDPAssociate:
-		return socksUDPAssociate(sio, host, port)
+		return socksUDPAssociate(sio, host, port, lg)
 	default:
 		_ = writeReply(sio, repCmdNotSupported, nil, 0)
 		return fmt.Errorf("unsupported command 0x%02x", hdr[1])
@@ -714,7 +741,7 @@ func runSocks(sio socksIO, cfg socksConfig) error {
 
 // greet performs the version/method negotiation and, if needed, the RFC 1929
 // username/password subnegotiation.
-func greet(sio socksIO, cfg socksConfig) error {
+func greet(sio socksIO, cfg socksConfig, lg sessLogger) error {
 	hdr, err := readFull(sio, 2)
 	if err != nil {
 		return fmt.Errorf("read greeting: %w", err)
@@ -746,7 +773,7 @@ func greet(sio socksIO, cfg socksConfig) error {
 		return errors.New("no acceptable authentication methods")
 	}
 	if chosen == methodUserPass {
-		if err := userPassAuth(sio, cfg); err != nil {
+		if err := userPassAuth(sio, cfg, lg); err != nil {
 			return err
 		}
 	}
@@ -756,7 +783,7 @@ func greet(sio socksIO, cfg socksConfig) error {
 // userPassAuth performs the RFC 1929 username/password subnegotiation.
 // File-backed credentials are refreshed here, i.e. right before the check on
 // every new connection.
-func userPassAuth(sio socksIO, cfg socksConfig) error {
+func userPassAuth(sio socksIO, cfg socksConfig, lg sessLogger) error {
 	ver, err := readFull(sio, 1)
 	if err != nil {
 		return err
@@ -787,12 +814,10 @@ func userPassAuth(sio socksIO, cfg socksConfig) error {
 		subtle.ConstantTimeCompare([]byte(cfgPass), wirePass) == 1 {
 		status = 0x00
 	}
-	if debugLog {
-		if status == 0x00 {
-			log.Printf("ws_socks: auth ok for user %q", cfgUser)
-		} else {
-			log.Printf("ws_socks: auth failed for user %q", string(wireUser))
-		}
+	if status == 0x00 {
+		lg.debug("auth ok for user %q", cfgUser)
+	} else {
+		lg.debug("auth failed for user %q", string(wireUser))
 	}
 	if _, err := sio.Write([]byte{0x01, status}); err != nil {
 		return err
@@ -838,24 +863,18 @@ func readAddress(r io.Reader, atyp byte) (string, error) {
 // socksConnect handles the CONNECT command: it dials the requested target
 // (resolving hostnames on the server), replies with the local bound address
 // and relays data between the session and the target.
-func socksConnect(sio socksIO, host string, port uint16) error {
+func socksConnect(sio socksIO, host string, port uint16, lg sessLogger) error {
 	target, err := net.Dial("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
 	if err != nil {
 		rep := mapDialError(err)
-		if debugLog {
-			log.Printf("ws_socks: CONNECT %s %s:%d failed: %v (REP %s)",
-				cmdTransport(cmdConnect), host, port, err, repName(rep))
-		}
+		lg.debug("CONNECT %s %s:%d failed: %v (REP %s)",
+			cmdTransport(cmdConnect), host, port, err, repName(rep))
 		_ = writeReply(sio, rep, nil, 0)
 		return err
 	}
 	lport, _ := tcpPort(target.LocalAddr())
-	if debugLog {
-		if debugLog {
-			log.Printf("ws_socks: CONNECT %s %s:%d -> %s",
-				cmdTransport(cmdConnect), host, port, target.RemoteAddr())
-		}
-	}
+	lg.debug("CONNECT %s %s:%d -> %s",
+		cmdTransport(cmdConnect), host, port, target.RemoteAddr())
 	if err := writeReply(sio, repSuccess, target.LocalAddr(), uint16(lport)); err != nil {
 		target.Close()
 		return err
@@ -871,21 +890,17 @@ func socksConnect(sio socksIO, host string, port uint16) error {
 // Note: RFC 1928 describes the reply as being sent once the peer connects
 // (carrying the peer's address); replying right after the bind is the
 // pragmatic variant that makes dynamic ports discoverable.
-func socksBind(sio socksIO, host string, port uint16) error {
+func socksBind(sio socksIO, host string, port uint16, lg sessLogger) error {
 	ln, err := net.Listen("tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
 	if err != nil {
-		if debugLog {
-			log.Printf("ws_socks: BIND %s %s:%d failed: %v", cmdTransport(cmdBind), host, port, err)
-		}
+		lg.debug("BIND %s %s:%d failed: %v", cmdTransport(cmdBind), host, port, err)
 		_ = writeReply(sio, repConnectionRefused, nil, 0)
 		return err
 	}
 	defer ln.Close()
 	laddr := ln.Addr()
 	lport, _ := tcpPort(laddr)
-	if debugLog {
-		log.Printf("ws_socks: BIND %s %s:%d -> listening on %s", cmdTransport(cmdBind), host, port, laddr)
-	}
+	lg.debug("BIND %s %s:%d -> listening on %s", cmdTransport(cmdBind), host, port, laddr)
 	if err := writeReply(sio, repSuccess, laddr, uint16(lport)); err != nil {
 		return err
 	}
@@ -906,9 +921,7 @@ func socksBind(sio socksIO, host string, port uint16) error {
 
 	select {
 	case conn := <-acceptCh:
-		if debugLog {
-			log.Printf("ws_socks: BIND %s accepted peer %s", laddr, conn.RemoteAddr())
-		}
+		lg.debug("BIND %s accepted peer %s", laddr, conn.RemoteAddr())
 		return relay(sio, conn)
 	case err := <-acceptErr:
 		return fmt.Errorf("bind accept: %w", err)
@@ -920,7 +933,7 @@ func socksBind(sio socksIO, host string, port uint16) error {
 // socksUDPAssociate handles the UDP ASSOCIATE command: it creates a server-side
 // UDP socket, replies with its address, then relays datagrams between SOCKS
 // UDP frames on the session and the UDP socket.
-func socksUDPAssociate(sio socksIO, host string, port uint16) error {
+func socksUDPAssociate(sio socksIO, host string, port uint16, lg sessLogger) error {
 	uc, err := net.ListenUDP("udp", nil)
 	if err != nil {
 		_ = writeReply(sio, repGeneralFailure, nil, 0)
@@ -932,16 +945,26 @@ func socksUDPAssociate(sio socksIO, host string, port uint16) error {
 		_ = writeReply(sio, repGeneralFailure, nil, 0)
 		return errors.New("unexpected udp local address type")
 	}
-	if debugLog {
-		if debugLog {
-			log.Printf("ws_socks: UDP ASSOCIATE %s from %s:%d, relay %s",
-				cmdTransport(cmdUDPAssociate), host, port, laddr)
-		}
-	}
+	lg.debug("UDP ASSOCIATE %s from %s:%d, relay %s",
+		cmdTransport(cmdUDPAssociate), host, port, laddr)
 	// From here on, inbound messages are UDP frames, not stream bytes.
 	sio.StartUDP()
 	if err := writeReply(sio, repSuccess, laddr, uint16(laddr.Port)); err != nil {
 		return err
+	}
+
+	// Track remote peers seen in this association so that first sightings of
+	// new UDP "connections" can be logged; bounded against abusive clients.
+	var seenMu sync.Mutex
+	seen := make(map[string]bool)
+	observePeer := func(addr string) {
+		seenMu.Lock()
+		defer seenMu.Unlock()
+		if seen[addr] || len(seen) >= maxSeenUDPPeers {
+			return
+		}
+		seen[addr] = true
+		lg.debug("UDP new peer %s", addr)
 	}
 
 	// session frames -> UDP targets
@@ -954,23 +977,21 @@ func socksUDPAssociate(sio socksIO, host string, port uint16) error {
 				}
 				dhost, dport, data, perr := parseUDPFrame(msg)
 				if perr != nil {
-					if debugLog {
-						log.Printf("ws_socks: bad udp frame: %v", perr)
-					}
+					lg.debug("bad udp frame: %v", perr)
 					continue
 				}
 				if len(data) == 0 {
 					continue // keepalive / empty datagram
 				}
-				raddr, rerr := net.ResolveUDPAddr("udp", net.JoinHostPort(dhost, strconv.Itoa(int(dport))))
+				daddr := net.JoinHostPort(dhost, strconv.Itoa(int(dport)))
+				observePeer(daddr)
+				raddr, rerr := net.ResolveUDPAddr("udp", daddr)
 				if rerr != nil {
-					if debugLog {
-						log.Printf("ws_socks: udp resolve %s:%d: %v", dhost, dport, rerr)
-					}
+					lg.debug("udp resolve %s: %v", daddr, rerr)
 					continue
 				}
-				if _, werr := uc.WriteTo(data, raddr); werr != nil && debugLog {
-					log.Printf("ws_socks: udp write to %s: %v", raddr, werr)
+				if _, werr := uc.WriteTo(data, raddr); werr != nil {
+					lg.debug("udp write to %s: %v", raddr, werr)
 				}
 			case <-sio.Done():
 				return
@@ -986,6 +1007,7 @@ func socksUDPAssociate(sio socksIO, host string, port uint16) error {
 		n, peer, rerr := uc.ReadFrom(buf)
 		if n > 0 {
 			last = time.Now()
+			observePeer(peer.String())
 			if _, werr := sio.Write(buildUDPFrame(peer, buf[:n])); werr != nil {
 				return werr
 			}
@@ -1000,9 +1022,7 @@ func socksUDPAssociate(sio socksIO, host string, port uint16) error {
 				default:
 				}
 				if time.Since(last) > udpIdleTimeout {
-					if debugLog {
-						log.Printf("ws_socks: udp association idle timeout")
-					}
+					lg.debug("udp association idle timeout")
 					return nil
 				}
 				continue
@@ -1222,8 +1242,8 @@ func main() {
 	}
 
 	var wg sync.WaitGroup
-	for _, u := range urls {
-		l := newListener(u, cfg)
+	for i, u := range urls {
+		l := newListener(i, u, cfg)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()

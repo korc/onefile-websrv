@@ -94,7 +94,7 @@ func connRead(t *testing.T, c net.Conn, n int) []byte {
 func startSocks(t *testing.T, sio socksIO, cfg socksConfig) {
 	t.Helper()
 	errCh := make(chan error, 1)
-	go func() { errCh <- runSocks(sio, cfg) }()
+	go func() { errCh <- runSocks(sio, cfg, sessLogger{0, 1}) }()
 	t.Cleanup(func() {
 		if tc, ok := sio.(*testIO); ok {
 			close(tc.done)
@@ -884,7 +884,7 @@ func TestEndToEndSocksOverWstnl(t *testing.T) {
 	srv := httptest.NewServer(pool)
 	defer srv.Close()
 
-	l := newListener("ws://"+srv.Listener.Addr().String()+"/socks", socksConfig{})
+	l := newListener(0, "ws://"+srv.Listener.Addr().String()+"/socks", socksConfig{})
 	go l.run()
 
 	// Wait for the listener to register.
@@ -993,7 +993,7 @@ func TestEndToEndUDPOverWstnl(t *testing.T) {
 	srv := httptest.NewServer(pool)
 	defer srv.Close()
 
-	l := newListener("ws://"+srv.Listener.Addr().String()+"/socks", socksConfig{})
+	l := newListener(0, "ws://"+srv.Listener.Addr().String()+"/socks", socksConfig{})
 	go l.run()
 
 	deadline := time.Now().Add(5 * time.Second)
