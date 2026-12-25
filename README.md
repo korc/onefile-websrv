@@ -229,6 +229,42 @@ onefile-websrv -listen wss://front.example.com/sockets/web -map /=file:/var/www
 - the tunnel connection is re-established automatically (with backoff) if it drops
 - `-wstnl-insecure` skips TLS certificate verification of the `wss://` endpoint
 
+#### SOCKS5 server helper (`ws_socks`)
+
+A helper program is available in `cmd/ws_socks` that binds a `wstnl` listener URL like `ws_tunnel`, but instead of tunnelling every session to a fixed TCP target, it serves the full SOCKS5 server protocol (RFC 1928) on each session opened on it:
+
+```sh
+go build ./cmd/ws_socks
+./ws_socks ws://front-end-srv/sockets/socks
+./ws_socks -user bob -pass ILoveAlice wss://example.com/iambob
+```
+
+Features:
+
+- `CONNECT` with IPv4, IPv6 and domain ATYPs; the proxy resolves hostnames itself (server-side resolution)
+- `BIND` (port binding): the server listens on the requested address and replies with the address actually bound — so requests for port `0` learn the real port — then relays the incoming peer connection once it arrives
+- `UDP ASSOCIATE` (UDP tunneling): server-side UDP relay with standard SOCKS UDP framing and a 2 minute idle timeout
+- Optional username/password authentication (RFC 1929) via `-user`/`-pass`; specifying one makes the other mandatory. When credentials are configured only the password method `0x02` is offered and auth is required; otherwise only `NO AUTH` `0x00` is offered
+- Credential values may be literals or be read from the environment/files with `env:<VAR>` / `file:<NAME>`:
+
+  ```sh
+  ./ws_socks -user env:SOCKS_USER -pass file:/etc/ws_socks/pass wss://example.com/iambob
+  ```
+
+  Environment variables are read at startup. A `file:` credential's last-modified timestamp is tracked and the file is re-read before authentication on every new connection when it changed, so rotating the file updates the accepted credentials without a restart (trailing newlines are trimmed; on stat/read errors the last known value is kept)
+- Standard `REP` error codes mapped from dial failures (e.g. connection refused, host unreachable)
+
+Note on `BIND`: RFC 1928 describes the reply as being sent once the peer connects (carrying the peer's address); `ws_socks` replies immediately after binding with the server's listening address instead, so dynamically assigned ports are discoverable; the relay then starts when the peer connects.
+
+A SOCKS5 client reaches the proxy by connecting to the `wstnl` pool URL as an ordinary websocket, e.g. bridged to TCP with `ws_client`:
+
+```sh
+./ws_client -listen 127.0.0.1:1080 ws://front-end-srv/sockets/socks
+curl --socks5-hostname 127.0.0.1:1080 http://example.com/
+```
+
+Each websocket session carries exactly one SOCKS operation (greeting, one request, then the relayed data); when the tunnelled connection ends, the session is closed and the client may open a new one.
+
 #### Debug handler
 
 Includes client certificate hash, which can be used for `-auth` option's `Cert` method
