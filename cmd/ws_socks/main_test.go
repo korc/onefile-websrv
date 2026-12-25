@@ -49,6 +49,7 @@ func (t *testIO) Write(p []byte) (int, error) { return t.rw.Write(p) }
 func (t *testIO) Close() error                { return t.rw.Close() }
 func (t *testIO) Done() <-chan struct{}       { return t.done }
 func (t *testIO) Chunks() <-chan []byte       { return t.chunks }
+func (t *testIO) StartUDP()                   {}
 
 const ioTimeout = 5 * time.Second
 
@@ -422,6 +423,49 @@ func TestCredFileRotationE2E(t *testing.T) {
 	startSocks(t, sio3, cfg)
 	if st := authWith(t, cli3, "bob", "secret2"); st != 0x00 {
 		t.Fatalf("rotated password auth status = 0x%02x, want success", st)
+	}
+}
+
+// TestChunkDeliveryGatedUntilUDPMode verifies that inbound session messages
+// are only delivered to the chunk channel (SOCKS UDP framing) after
+// StartUDP(): pre-association control messages (greeting, auth, request)
+// must not reach the UDP frame parser, which would log bogus errors like
+// "bad udp frame: short udp frame" / "bad udp atyp 0x6f".
+func TestChunkDeliveryGatedUntilUDPMode(t *testing.T) {
+	l := &listener{sessions: make(map[uint32]*session), done: make(chan struct{})}
+	st := newSession(7, l)
+	l.sessions[7] = st
+
+	frameBinary := func(payload []byte) []byte {
+		out := make([]byte, 4+len(payload))
+		binary.BigEndian.PutUint32(out, 7)
+		copy(out[4:], payload)
+		return out
+	}
+
+	// A 3-byte greeting-like message before UDP mode: must go to the stream
+	// only, never to the chunk channel.
+	l.handleBinary(frameBinary([]byte{5, 1, 2}))
+	select {
+	case c := <-st.chunks:
+		t.Fatalf("pre-UDP message delivered to chunks: %v", c)
+	default:
+	}
+	if len(st.stream.buf) != 3 {
+		t.Fatalf("pre-UDP message not fed to stream: buf=%v", st.stream.buf)
+	}
+
+	// After StartUDP, messages must arrive as discrete chunks.
+	st.StartUDP()
+	frame := []byte{0, 0, 0, atypIPv4, 127, 0, 0, 1, 0, 35, 'h', 'i'}
+	l.handleBinary(frameBinary(frame))
+	select {
+	case c := <-st.chunks:
+		if !bytes.Equal(c, frame) {
+			t.Fatalf("chunk = %v, want %v", c, frame)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("post-UDP message not delivered to chunks")
 	}
 }
 
@@ -915,5 +959,109 @@ func TestEndToEndSocksOverWstnl(t *testing.T) {
 	}
 	if !bytes.Equal(resp, payload) {
 		t.Fatalf("echo = %q, want %q", resp, payload)
+	}
+}
+
+// TestEndToEndUDPOverWstnl runs a UDP ASSOCIATE through the real session
+// framing (mini wstnl front-end + live ws_socks listener), verifying that
+// pre-association control messages never reach the UDP frame parser.
+func TestEndToEndUDPOverWstnl(t *testing.T) {
+	ul, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ul.Close()
+	go func() {
+		buf := make([]byte, 64*1024)
+		for {
+			n, peer, rerr := ul.ReadFrom(buf)
+			if n > 0 {
+				_, _ = ul.WriteTo(buf[:n], peer)
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+	_, echoPort := hostPort(t, ul.LocalAddr().String())
+
+	pool := &miniPool{
+		upgrader: grlws.Upgrader{CheckOrigin: func(*http.Request) bool { return true }},
+		sessions: make(map[uint32]*miniClient),
+		pending:  make(map[uint32]chan error),
+	}
+	srv := httptest.NewServer(pool)
+	defer srv.Close()
+
+	l := newListener("ws://"+srv.Listener.Addr().String()+"/socks", socksConfig{})
+	go l.run()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		pool.mu.Lock()
+		have := pool.listener != nil
+		pool.mu.Unlock()
+		if have {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("ws_socks listener did not connect to the front-end")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	cli, _, err := grlws.DefaultDialer.Dial("ws://"+srv.Listener.Addr().String()+"/socks", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cli.Close() })
+	t.Cleanup(func() { l.close() })
+
+	_ = cli.SetReadDeadline(time.Now().Add(ioTimeout))
+	_ = cli.SetWriteDeadline(time.Now().Add(ioTimeout))
+
+	// Greeting.
+	if err := cli.WriteMessage(grlws.BinaryMessage, []byte{socksVer, 1, methodNone}); err != nil {
+		t.Fatal(err)
+	}
+	_, gdata, rerr := cli.ReadMessage()
+	if rerr != nil || len(gdata) != 2 || gdata[1] != methodNone {
+		t.Fatalf("bad greeting reply: %v %v", rerr, gdata)
+	}
+
+	// UDP ASSOCIATE.
+	if err := cli.WriteMessage(grlws.BinaryMessage,
+		connectRequest(cmdUDPAssociate, atypIPv4, "127.0.0.1", 0)); err != nil {
+		t.Fatal(err)
+	}
+	_, data, err := cli.ReadMessage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 10 || data[0] != socksVer || data[1] != repSuccess {
+		t.Fatalf("bad UDP ASSOCIATE reply: %v", data)
+	}
+
+	// Send one framed datagram to the echo server and read the echo back.
+	payload := []byte("udp-e2e")
+	frame := []byte{0, 0, 0, atypIPv4, 127, 0, 0, 1, byte(echoPort >> 8), byte(echoPort)}
+	frame = append(frame, payload...)
+	if err := cli.WriteMessage(grlws.BinaryMessage, frame); err != nil {
+		t.Fatal(err)
+	}
+	var resp []byte
+	wantLen := 10 + len(payload)
+	for len(resp) < wantLen {
+		_, data, rerr := cli.ReadMessage()
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		resp = append(resp, data...)
+	}
+	if !bytes.Equal(resp[10:], payload) {
+		t.Fatalf("udp echo frame = %v, want payload %q at offset 10", resp, payload)
+	}
+	if resp[4] != 127 || resp[5] != 0 || resp[6] != 0 || resp[7] != 1 {
+		t.Fatalf("udp echo source addr = %v", resp[4:8])
 	}
 }

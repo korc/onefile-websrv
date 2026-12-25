@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -219,6 +220,7 @@ type socksIO interface {
 	io.ReadWriteCloser
 	Done() <-chan struct{}
 	Chunks() <-chan []byte
+	StartUDP()
 }
 
 // ---------------------------------------------------------------------------
@@ -315,12 +317,13 @@ func (s *byteStream) Read(p []byte) (int, error) {
 // session is one wstnl session (one websocket client tunnelling into this
 // listener) running the SOCKS5 server protocol.
 type session struct {
-	id     uint32
-	l      *listener
-	stream *byteStream
-	chunks chan []byte
-	doneCh chan struct{}
-	once   sync.Once
+	id      uint32
+	l       *listener
+	stream  *byteStream
+	chunks  chan []byte
+	doneCh  chan struct{}
+	udpMode atomic.Bool
+	once    sync.Once
 }
 
 func newSession(id uint32, l *listener) *session {
@@ -360,6 +363,13 @@ func (s *session) Done() <-chan struct{} { return s.doneCh }
 // Chunks returns the channel of discrete websocket messages (used for SOCKS
 // UDP datagrams, which must preserve message boundaries).
 func (s *session) Chunks() <-chan []byte { return s.chunks }
+
+// StartUDP switches the session into UDP mode: from now on inbound messages
+// are delivered as discrete chunks (for SOCKS UDP datagram framing) instead
+// of being appended to the byte stream. Pre-association control messages
+// (greeting, auth, request) must never reach the chunk stream, or the UDP
+// frame parser would misinterpret them.
+func (s *session) StartUDP() { s.udpMode.Store(true) }
 
 // terminate ends the session: it unblocks all readers and waits, removes the
 // session from the listener and (if notify) tells the front-end that the
@@ -496,15 +506,19 @@ func (l *listener) handleBinary(data []byte) {
 	if st == nil {
 		return
 	}
-	st.stream.feed(payload)
-	// Also keep the discrete message for SOCKS UDP framing. The channel is
-	// buffered and never blocks the read loop; dropping a datagram when the
-	// session is not consuming chunks is acceptable (UDP is lossy).
-	cp := append([]byte(nil), payload...)
-	select {
-	case st.chunks <- cp:
-	default:
+	if st.udpMode.Load() {
+		// UDP mode: keep the discrete message for SOCKS UDP framing. The
+		// channel is buffered and never blocks the read loop; dropping a
+		// datagram when the session is not consuming chunks is acceptable
+		// (UDP is lossy).
+		cp := append([]byte(nil), payload...)
+		select {
+		case st.chunks <- cp:
+		default:
+		}
+		return
 	}
+	st.stream.feed(payload)
 }
 
 func (l *listener) run() {
@@ -924,6 +938,8 @@ func socksUDPAssociate(sio socksIO, host string, port uint16) error {
 				cmdTransport(cmdUDPAssociate), host, port, laddr)
 		}
 	}
+	// From here on, inbound messages are UDP frames, not stream bytes.
+	sio.StartUDP()
 	if err := writeReply(sio, repSuccess, laddr, uint16(laddr.Port)); err != nil {
 		return err
 	}
